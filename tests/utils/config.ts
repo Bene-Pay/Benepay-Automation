@@ -100,6 +100,25 @@ export const APPROVER2_ACTIVE_CREDENTIALS =
     ENVIRONMENT as keyof typeof APPROVER2_CREDENTIALS
   ];
 
+// BUDGET HOLDER CREDENTIALS
+export const BUDGET_HOLDER_CREDENTIALS = {
+  DEV: {
+    username: process.env.DEV_BUDGET_HOLDER_USERNAME || '',
+    password: process.env.DEV_BUDGET_HOLDER_PASSWORD || '',
+  },
+
+  UAT: {
+    username: process.env.UAT_BUDGET_HOLDER_USERNAME || '',
+    password: process.env.UAT_BUDGET_HOLDER_PASSWORD || '',
+  },
+};
+
+// ACTIVE BUDGET HOLDER
+export const BUDGET_HOLDER_ACTIVE_CREDENTIALS =
+  BUDGET_HOLDER_CREDENTIALS[
+    ENVIRONMENT as keyof typeof BUDGET_HOLDER_CREDENTIALS
+  ];
+
 // MFA
 export const MFA = {
   admin: process.env.ADMIN_MFA_SECRET!,
