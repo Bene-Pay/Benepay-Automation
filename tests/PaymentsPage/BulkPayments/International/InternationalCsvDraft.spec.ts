@@ -2,10 +2,11 @@ import { expect, test } from '../../../utils/adminFixture.js';
 import { BASE_URL } from '../../../utils/config.js';
 import { requireVisible } from '../../../utils/dynamicData.js';
 import type { APIResponse, Page } from '@playwright/test';
+import type { ApiDiagnosticsCollector } from '../../../utils/reportingMetadata.js';
 
 test.setTimeout(90_000);
 
-test('submit a dynamically generated International CSV draft', async ({ page }) => {
+test('submit a dynamically generated International CSV draft', async ({ page, apiDiagnostics }) => {
   const clientListResponsePromise = page.waitForResponse(
     (response) => response.url().includes('/v1/clientList'),
     { timeout: 30_000 }
@@ -24,7 +25,12 @@ test('submit a dynamically generated International CSV draft', async ({ page }) 
 
   const headers = { Authorization: `Bearer ${token}` };
   const clientList = (await clientListResponse.json()) as Client[];
-  const lookupResponse = await page.request.get(`${apiBaseUrl}/v1/lookup/35`, { headers });
+  const lookupUrl = `${apiBaseUrl}/v1/lookup/35`;
+  const lookupResponse = await apiDiagnostics.requestDirect({
+    method: 'GET', url: lookupUrl,
+    step: 'Resolve International CSV file type', requestData: { lookupId: 35 },
+    send: () => page.request.get(lookupUrl, { headers }),
+  });
   const fileTypes = await readApiData<LookupEntry[]>(lookupResponse, 'bulk file types');
   const csvFileType = fileTypes.find((fileType) => fileType.lookupCode === 'INTLCSV');
   if (!csvFileType) throw new Error('The International CSV file type is not configured.');
@@ -33,7 +39,8 @@ test('submit a dynamically generated International CSV draft', async ({ page }) 
     page,
     apiBaseUrl,
     headers,
-    clientList
+    clientList,
+    apiDiagnostics
   );
   const runId = Date.now();
   const fileName = `playwright-international-${runId}.csv`;
@@ -84,18 +91,24 @@ test('submit a dynamically generated International CSV draft', async ({ page }) 
     .map((row) => row.map(escapeCsv).join(','))
     .join('\r\n');
 
-  const uploadResponse = await page.request.post(`${apiBaseUrl}/v1/bulk-payment/upload`, {
-    headers,
-    data: {
-      clientId: clientAndAccount.client.clientId,
-      file: Buffer.from(csv, 'utf8').toString('base64'),
-      currency,
-      debitAccountId: clientAndAccount.account.clientAccountId,
-      fileName,
-      fileType: csvFileType.seqNo,
-      processDate: processingDateText,
-      description: `Playwright International CSV draft ${runId}`,
-    },
+  const uploadUrl = `${apiBaseUrl}/v1/bulk-payment/upload`;
+  const uploadRequestData = {
+    clientId: clientAndAccount.client.clientId,
+    file: Buffer.from(csv, 'utf8').toString('base64'),
+    currency,
+    debitAccountId: clientAndAccount.account.clientAccountId,
+    fileName,
+    fileType: csvFileType.seqNo,
+    processDate: processingDateText,
+    description: `Playwright International CSV draft ${runId}`,
+  };
+  const uploadResponse = await apiDiagnostics.requestDirect({
+    method: 'POST', url: uploadUrl, step: 'Validate International CSV upload',
+    requestData: { currency, amount: 1, fileType: csvFileType.seqNo },
+    send: () => page.request.post(uploadUrl, {
+      headers,
+      data: uploadRequestData,
+    }),
   });
   const uploadResult = await readApiData<UploadResult>(uploadResponse, 'International CSV upload');
   expect(
@@ -171,17 +184,25 @@ async function findClientAccountWithAllowedCurrency(
   page: Page,
   apiBaseUrl: string,
   headers: Record<string, string>,
-  clients: Client[]
+  clients: Client[],
+  apiDiagnostics: ApiDiagnosticsCollector
 ): Promise<{ client: Client; account: ClientAccount; currency: string }> {
   for (const client of clients) {
     if (Number(client.clientId) <= 0) continue;
 
+    const accountsUrl = `${apiBaseUrl}/v1/clients/${client.clientId}/accounts`;
+    const preferenceUrl = `${apiBaseUrl}/v1/clients/preferences/${client.clientId}/AL_INV_CCY`;
     const [accountsResponse, preferenceResponse] = await Promise.all([
-      page.request.get(`${apiBaseUrl}/v1/clients/${client.clientId}/accounts`, { headers }),
-      page.request.get(
-        `${apiBaseUrl}/v1/clients/preferences/${client.clientId}/AL_INV_CCY`,
-        { headers }
-      ),
+      apiDiagnostics.requestDirect({
+        method: 'GET', url: accountsUrl, step: 'Find eligible client account',
+        requestData: { clientId: client.clientId },
+        send: () => page.request.get(accountsUrl, { headers }),
+      }),
+      apiDiagnostics.requestDirect({
+        method: 'GET', url: preferenceUrl, step: 'Find eligible client currency',
+        requestData: { clientId: client.clientId },
+        send: () => page.request.get(preferenceUrl, { headers }),
+      }),
     ]);
 
     const accounts = await readApiData<ClientAccount[]>(

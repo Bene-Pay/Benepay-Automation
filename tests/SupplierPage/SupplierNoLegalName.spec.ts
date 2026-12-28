@@ -10,11 +10,11 @@ import * as fs from 'fs';
 
 const APPROVER_AUTH_FILE = AUTH_FILES.approver;
 
-test('Supplier no legal name ', async ({  page,
-  browser, }) => {
+test('Supplier no legal name ', async ({ page, browser, apiDiagnostics }) => {
 
   const approverContext = await browser.newContext();
   const approverPage = await approverContext.newPage();
+  apiDiagnostics.watchPage(approverPage);
   await injectApproverSessionStorage(approverPage);
 
   // Approver approves invoice

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../utils/reportingFixture.js';
 import 'dotenv/config';
 import { BASE_URL } from '../utils/config.js';
 

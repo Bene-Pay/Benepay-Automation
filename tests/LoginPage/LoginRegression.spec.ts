@@ -1,4 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect } from '../utils/loginReportingFixture.js';
+import type { Page } from '@playwright/test';
+import type { ApiDiagnosticsCollector } from '../utils/reportingMetadata.js';
 import {
   ADMIN_ACTIVE_CREDENTIALS,
   BASE_URL,
@@ -190,8 +192,8 @@ test.describe('Login Regression Suite (TC_LOGIN_001 - TC_LOGIN_025)', () => {
     await expect(page.getByText('EPIC', { exact: true }).first()).toBeVisible({ timeout: 15_000 });
   });
 
-  test('TC_LOGIN_020: MFA challenge rejects an invalid OTP', async ({ page }) => {
-    const cognito = await mockTotpChallenge(page, 'The OTP code is invalid.');
+  test('TC_LOGIN_020: MFA challenge rejects an invalid OTP', async ({ page, apiDiagnostics }) => {
+    const cognito = await mockTotpChallenge(page, 'The OTP code is invalid.', apiDiagnostics);
     await submitMockLogin(page);
     const codeInput = await waitForMfaChallenge(page);
 
@@ -202,8 +204,8 @@ test.describe('Login Regression Suite (TC_LOGIN_001 - TC_LOGIN_025)', () => {
     expect(cognito.submittedCodes).toEqual(['123456']);
   });
 
-  test('TC_LOGIN_021: MFA challenge requires an OTP', async ({ page }) => {
-    const cognito = await mockTotpChallenge(page, 'The OTP code is invalid.');
+  test('TC_LOGIN_021: MFA challenge requires an OTP', async ({ page, apiDiagnostics }) => {
+    const cognito = await mockTotpChallenge(page, 'The OTP code is invalid.', apiDiagnostics);
     await submitMockLogin(page);
     await waitForMfaChallenge(page);
 
@@ -216,8 +218,8 @@ test.describe('Login Regression Suite (TC_LOGIN_001 - TC_LOGIN_025)', () => {
     await expect(page.getByRole('textbox', { name: /Code/i })).toBeVisible();
   });
 
-  test('TC_LOGIN_022: MFA challenge rejects an expired OTP', async ({ page }) => {
-    const cognito = await mockTotpChallenge(page, 'The OTP code has expired.');
+  test('TC_LOGIN_022: MFA challenge rejects an expired OTP', async ({ page, apiDiagnostics }) => {
+    const cognito = await mockTotpChallenge(page, 'The OTP code has expired.', apiDiagnostics);
     await submitMockLogin(page);
     const codeInput = await waitForMfaChallenge(page);
 
@@ -228,8 +230,8 @@ test.describe('Login Regression Suite (TC_LOGIN_001 - TC_LOGIN_025)', () => {
     expect(cognito.submittedCodes).toEqual(['234567']);
   });
 
-  test('TC_LOGIN_023: MFA challenge rejects a reused OTP', async ({ page }) => {
-    const cognito = await mockTotpChallenge(page, 'The OTP code has already been used.');
+  test('TC_LOGIN_023: MFA challenge rejects a reused OTP', async ({ page, apiDiagnostics }) => {
+    const cognito = await mockTotpChallenge(page, 'The OTP code has already been used.', apiDiagnostics);
     await submitMockLogin(page);
     const codeInput = await waitForMfaChallenge(page);
 
@@ -240,16 +242,16 @@ test.describe('Login Regression Suite (TC_LOGIN_001 - TC_LOGIN_025)', () => {
     expect(cognito.submittedCodes).toEqual(['345678']);
   });
 
-  test('TC_LOGIN_024: Locked account sign-in displays the Cognito lockout error', async ({ page }) => {
-    await mockCognitoLockout(page);
+  test('TC_LOGIN_024: Locked account sign-in displays the Cognito lockout error', async ({ page, apiDiagnostics }) => {
+    await mockCognitoLockout(page, apiDiagnostics);
     await submitMockLogin(page);
 
     await expect(page.getByText(/account is locked|password attempts exceeded|too many failed attempts/i))
       .toBeVisible({ timeout: 15_000 });
   });
 
-  test('TC_LOGIN_025: Disabled account sign-in displays the Cognito error', async ({ page }) => {
-    await mockCognitoDisabledAccount(page);
+  test('TC_LOGIN_025: Disabled account sign-in displays the Cognito error', async ({ page, apiDiagnostics }) => {
+    await mockCognitoDisabledAccount(page, apiDiagnostics);
     await submitMockLogin(page);
 
     await expect(page.getByText(/user is disabled|account is disabled/i))
@@ -279,8 +281,19 @@ function cognitoHeaders(page: Page) {
   };
 }
 
-async function mockTotpChallenge(page: Page, responseMessage: string) {
+async function mockTotpChallenge(
+  page: Page,
+  responseMessage: string,
+  apiDiagnostics: ApiDiagnosticsCollector
+) {
   const submittedCodes: string[] = [];
+  apiDiagnostics.expectResponse({
+    method: 'POST',
+    endpointIncludes: '/identity-provider',
+    status: 400,
+    operation: 'RespondToAuthChallenge',
+    description: 'Expected mocked Cognito rejection for the MFA challenge',
+  });
 
   await page.route(/cognito-idp\.[^/]+\.amazonaws\.com/, async (route) => {
     const request = route.request();
@@ -331,7 +344,14 @@ async function mockTotpChallenge(page: Page, responseMessage: string) {
   return { submittedCodes };
 }
 
-async function mockCognitoLockout(page: Page) {
+async function mockCognitoLockout(page: Page, apiDiagnostics: ApiDiagnosticsCollector) {
+  apiDiagnostics.expectResponse({
+    method: 'POST',
+    endpointIncludes: '/identity-provider',
+    status: 400,
+    operation: 'InitiateAuth',
+    description: 'Expected mocked Cognito account lockout response',
+  });
   await page.route(/cognito-idp\.[^/]+\.amazonaws\.com/, async (route) => {
     const request = route.request();
     const target = request.headers()['x-amz-target'] || '';
@@ -360,7 +380,14 @@ async function mockCognitoLockout(page: Page) {
   });
 }
 
-async function mockCognitoDisabledAccount(page: Page) {
+async function mockCognitoDisabledAccount(page: Page, apiDiagnostics: ApiDiagnosticsCollector) {
+  apiDiagnostics.expectResponse({
+    method: 'POST',
+    endpointIncludes: '/identity-provider',
+    status: 400,
+    operation: 'InitiateAuth',
+    description: 'Expected mocked Cognito disabled-account response',
+  });
   await page.route(/cognito-idp\.[^/]+\.amazonaws\.com/, async (route) => {
     const request = route.request();
     const target = request.headers()['x-amz-target'] || '';

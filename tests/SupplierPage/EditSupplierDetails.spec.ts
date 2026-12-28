@@ -16,12 +16,12 @@ function randomAccountNumber(): string {
   return Math.floor(10000000 + Math.random() * 90000000).toString();
 }
 
-test('edit supplier and add bank account', async ({  page,
-  browser, }) => {
+test('edit supplier and add bank account', async ({ page, browser, apiDiagnostics }) => {
 
-   const approverContext = await browser.newContext();
+  const approverContext = await browser.newContext();
   const approverPage = await approverContext.newPage();
-    await injectApproverSessionStorage(approverPage);
+  apiDiagnostics.watchPage(approverPage);
+  await injectApproverSessionStorage(approverPage);
 
         // Approver approves invoice   Uncomment this line if the supplier being edited is in "Pending Approval" status and needs to be approved before editing.  
     // await approvePendingSupplier(approverPage);

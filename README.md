@@ -52,6 +52,52 @@ files, and do not commit either.
 Use test accounts that have the permissions required by the tests. A valid
 login alone does not grant access to every page or action.
 
+## Daily regression runner
+
+The Git Bash runner is self-contained: it calls `npx playwright test` directly
+and does not require the optional `run_pw` shell function. It uses `UAT` by
+default if `ENVIRONMENT` is not set in the shell; the `.env` value alone does
+not select the runner environment. Select the target by setting `ENVIRONMENT`
+on the command. The chosen environment must have its URL, credentials, and MFA
+secrets configured in `.env`. Authentication snapshots are prepared
+automatically before regression modules run.
+
+List the full suite without executing tests:
+
+```bash
+bash scripts/run-daily-regression.sh --list-only
+```
+
+List without Payments (40 regression tests plus 2 authentication-preparation
+tests):
+
+```bash
+bash scripts/run-daily-regression.sh --list-only --skip-payments
+```
+
+Execute the full UAT suite (53 regression tests plus 2 authentication-preparation
+tests):
+
+```bash
+ENVIRONMENT=UAT bash scripts/run-daily-regression.sh
+```
+
+Execute without Payments:
+
+```bash
+ENVIRONMENT=UAT bash scripts/run-daily-regression.sh --skip-payments
+```
+
+The DEV variants are:
+
+```bash
+ENVIRONMENT=DEV bash scripts/run-daily-regression.sh
+ENVIRONMENT=DEV bash scripts/run-daily-regression.sh --skip-payments
+```
+
+Every run creates unique HTML, JSON, Excel, Playwright artifact, and summary
+paths under `reports/daily-<environment>/`.
+
 ## Create local login sessions
 
 The test fixtures read local session snapshots from `.auth`. Create or refresh

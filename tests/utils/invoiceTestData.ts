@@ -88,10 +88,8 @@ export async function openInvoiceFormWithAvailableData(
   );
 
   const accountCombobox = page
-    .getByText('Supplier Account', { exact: false })
-    .last()
-    .locator('..')
-    .getByRole('combobox');
+    .getByRole('textbox', { name: 'Supplier Address' })
+    .locator('xpath=preceding::button[@role="combobox"][1]');
   await expect(accountCombobox).toBeEnabled({ timeout: 15_000 });
   await chooseAvailableOption(
     page,
@@ -112,7 +110,7 @@ export async function chooseAvailableOption(
   combobox: Locator,
   preferred?: RegExp
 ): Promise<void> {
-  await combobox.click();
+  await combobox.click({ timeout: 15_000 });
   const listbox = page.getByRole('listbox').last();
   const options = listbox.getByRole('option');
   await expect(options.first()).toBeVisible({ timeout: 15_000 });
@@ -145,16 +143,17 @@ export async function selectUploadInvoiceClientAndCurrency(
     .nth(1)
     .locator('..')
     .getByRole('combobox');
-  await expect(currencyCombobox).toBeEnabled({ timeout: 15_000 });
-
   const selectedCurrency = (await currencyCombobox.innerText()).trim();
-  if (!new RegExp(`\\b${setup.currency}\\b`, 'i').test(selectedCurrency)) {
-    await chooseAvailableOption(
-      page,
-      currencyCombobox,
-      new RegExp(`\\b${setup.currency}\\b`, 'i')
-    );
-  }
+  const expectedCurrency = new RegExp(`\\b${setup.currency}\\b`, 'i');
+  if (expectedCurrency.test(selectedCurrency)) return;
+
+  await expect(currencyCombobox, 'Invoice currency must be selectable when it does not match the approved test currency.')
+    .toBeEnabled({ timeout: 15_000 });
+  await chooseAvailableOption(
+    page,
+    currencyCombobox,
+    expectedCurrency
+  );
 }
 
 export async function selectUploadInvoiceSupplier(
@@ -165,11 +164,13 @@ export async function selectUploadInvoiceSupplier(
     .locator('label[for="supplier"]')
     .locator('xpath=../..')
     .getByRole('combobox');
-  const accountsResponse = page.waitForResponse((response) =>
-    response.url().includes(`/v1/suppliers/${setup.supplierId}/bank-accounts`)
-  );
-  await selectDynamicOption(page, supplierCombobox, setup.supplierName);
-  await accountsResponse;
+  if ((await supplierCombobox.innerText()).trim() !== setup.supplierName) {
+    const accountsResponse = page.waitForResponse((response) =>
+      response.url().includes(`/v1/suppliers/${setup.supplierId}/bank-accounts`)
+    );
+    await selectDynamicOption(page, supplierCombobox, setup.supplierName);
+    await accountsResponse;
+  }
 }
 
 async function findInvoiceSetup(

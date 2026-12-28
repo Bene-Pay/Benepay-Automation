@@ -1,4 +1,4 @@
-import { test as base, expect } from '@playwright/test';
+import { test as base, expect } from './reportingFixture.js';
 import type { Page } from '@playwright/test';
 import * as fs from 'fs';
 import { ADMIN_AUTH_FILE, BASE_URL } from './config.js';
