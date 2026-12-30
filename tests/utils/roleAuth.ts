@@ -4,15 +4,71 @@ import type { Page } from '@playwright/test';
 import {
   ADMIN_ACTIVE_CREDENTIALS,
   APPROVER_ACTIVE_CREDENTIALS,
+  APPROVER2_ACTIVE_CREDENTIALS,
   AUTH_FILES,
   BASE_URL,
+  BUDGET_HOLDER_ACTIVE_CREDENTIALS,
   ENVIRONMENT,
+  E2E_CLIENT_NAME,
+  E2E_SUPPLIER_NAME,
   MFA,
 } from './config.js';
 import { errors, type Response } from '@playwright/test';
 import { generateOTP } from './otp.js';
 
-export type AuthRole = 'admin' | 'approver';
+export type AuthRole = 'admin' | 'approver' | 'approver2' | 'budgetHolder';
+
+const roleLabels: Record<AuthRole, string> = {
+  admin: 'Admin',
+  approver: 'Approver 1',
+  approver2: 'Approver 2',
+  budgetHolder: 'Budget Holder',
+};
+
+function credentialsForRole(role: AuthRole) {
+  switch (role) {
+    case 'admin': return ADMIN_ACTIVE_CREDENTIALS;
+    case 'approver': return APPROVER_ACTIVE_CREDENTIALS;
+    case 'approver2': return APPROVER2_ACTIVE_CREDENTIALS;
+    case 'budgetHolder': return BUDGET_HOLDER_ACTIVE_CREDENTIALS;
+  }
+}
+
+function mfaSecretForRole(role: AuthRole): string {
+  switch (role) {
+    case 'admin': return MFA.admin;
+    case 'approver': return MFA.APPROVER;
+    case 'approver2': return MFA.approver2;
+    case 'budgetHolder': return MFA.budgetHolder;
+  }
+}
+
+export function validateRoleConfiguration(roles: AuthRole[]): void {
+  const missing: string[] = [];
+  if (!BASE_URL) missing.push(`${ENVIRONMENT} application URL`);
+  for (const role of roles) {
+    const credentials = credentialsForRole(role);
+    if (!credentials?.username) missing.push(`${roleLabels[role]} username`);
+    if (!credentials?.password) missing.push(`${roleLabels[role]} password`);
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required ${ENVIRONMENT} E2E configuration: ${missing.join(', ')}.`
+    );
+  }
+}
+
+export function validateE2EPayoutConfiguration(): void {
+  validateRoleConfiguration(['admin', 'approver', 'approver2', 'budgetHolder']);
+  const missingData: string[] = [];
+  if (!E2E_CLIENT_NAME.trim()) missingData.push(`${ENVIRONMENT}_E2E_CLIENT_NAME`);
+  if (!E2E_SUPPLIER_NAME.trim()) missingData.push(`${ENVIRONMENT}_E2E_SUPPLIER_NAME`);
+  if (missingData.length > 0) {
+    throw new Error(
+      `Missing approved E2E test data configuration: ${missingData.join(', ')}.`
+    );
+  }
+}
 
 export type AuthSetupFailureCategory =
   | 'missing-auth-snapshot'
@@ -48,11 +104,10 @@ interface AuthSnapshot {
 }
 
 export async function loginAsRole(page: Page, role: AuthRole): Promise<void> {
-  const credentials = role === 'admin'
-    ? ADMIN_ACTIVE_CREDENTIALS
-    : APPROVER_ACTIVE_CREDENTIALS;
-  const username = credentials?.username;
-  const password = credentials?.password;
+  validateRoleConfiguration([role]);
+  const credentials = credentialsForRole(role);
+  const username = credentials.username;
+  const password = credentials.password;
 
   if (!username || !password) {
     throw new Error(`Missing ${role} credentials for ${BASE_URL}.`);
@@ -62,10 +117,10 @@ export async function loginAsRole(page: Page, role: AuthRole): Promise<void> {
   await page.getByPlaceholder('Username').fill(username);
   await page.getByPlaceholder('Password').fill(password);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await completeMfaIfRequired(page, role === 'admin' ? MFA.admin : MFA.APPROVER);
+  await completeMfaIfRequired(page, role);
 
   const destination = await Promise.race([
-    page.waitForURL(/\/(client-debtors|user-profile|approvals|insights)/, { timeout: 30_000 })
+    page.waitForURL(/\/(client-debtors|user-profile|approvals|budget-holder-approvals|insights)/, { timeout: 30_000 })
       .then(() => 'dashboard' as const),
     page.getByRole('heading', { name: 'Change Password' })
       .waitFor({ state: 'visible', timeout: 30_000 })
@@ -167,7 +222,7 @@ export function readRoleAuth(role: AuthRole): AuthSnapshot {
       `The ${role} authentication snapshot was generated for a different environment.`
     );
   }
-  if (metadata.role !== 'admin' && metadata.role !== 'approver') {
+  if (!isAuthRole(metadata.role)) {
     throw new AuthSetupError(
       'invalid-auth-snapshot',
       `The ${role} authentication snapshot has invalid role metadata.`
@@ -218,8 +273,16 @@ export async function injectRoleAuth(page: Page, role: AuthRole): Promise<void> 
 }
 
 async function validateRoleSession(page: Page, role: AuthRole): Promise<void> {
-  const route = role === 'admin' ? 'client-debtors' : 'approvals';
-  const heading = role === 'admin' ? 'Clients' : 'Approval Management';
+  const route = role === 'admin'
+    ? 'client-debtors'
+    : role === 'budgetHolder'
+      ? 'budget-holder-approvals'
+      : 'approvals';
+  const heading = role === 'admin'
+    ? 'Clients'
+    : role === 'budgetHolder'
+      ? undefined
+      : 'Approval Management';
   let response: Response | null;
   try {
     response = await page.goto(`${BASE_URL}/${route}`);
@@ -253,8 +316,12 @@ async function validateRoleSession(page: Page, role: AuthRole): Promise<void> {
   }
 
   try {
-    await page.getByRole('heading', { name: heading, exact: true })
-      .waitFor({ state: 'visible', timeout: 15_000 });
+    if (heading) {
+      await page.getByRole('heading', { name: heading, exact: true })
+        .waitFor({ state: 'visible', timeout: 15_000 });
+    } else {
+      await page.locator('main').waitFor({ state: 'visible', timeout: 15_000 });
+    }
   } catch (error) {
     if (!(error instanceof errors.TimeoutError)) throw error;
 
@@ -306,11 +373,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isAuthRole(value: unknown): value is AuthRole {
+  return value === 'admin'
+    || value === 'approver'
+    || value === 'approver2'
+    || value === 'budgetHolder';
+}
+
 function isStringRecord(value: unknown): value is Record<string, string> {
   return isRecord(value) && Object.values(value).every((item) => typeof item === 'string');
 }
 
-export async function completeMfaIfRequired(page: Page, secret: string): Promise<void> {
+export async function completeMfaIfRequired(
+  page: Page,
+  role: AuthRole,
+  secret = mfaSecretForRole(role)
+): Promise<void> {
   const codeInput = page.getByRole('textbox', { name: /code/i }).first();
   try {
     await codeInput.waitFor({ state: 'visible', timeout: 3_000 });
@@ -320,7 +398,9 @@ export async function completeMfaIfRequired(page: Page, secret: string): Promise
   }
 
   if (!secret) {
-    throw new Error('MFA challenge is active, but the matching MFA secret is not configured.');
+    throw new Error(
+      `${roleLabels[role]} MFA challenge is active, but the matching ${ENVIRONMENT} MFA secret is not configured.`
+    );
   }
   await codeInput.fill(generateOTP(secret));
   await page.getByRole('button', { name: /confirm|verify/i }).click();

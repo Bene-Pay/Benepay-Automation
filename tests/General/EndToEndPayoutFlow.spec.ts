@@ -1,19 +1,26 @@
-import * as fs from 'fs';
-import { test, expect, type Locator, type Page } from '@playwright/test';
+import { test, expect, type APIResponse, type Locator, type Page } from '../utils/reportingFixture.js';
 import {
-  ADMIN_AUTH_FILE,
-  APPROVER_AUTH_FILE,
-  APPROVER2_ACTIVE_CREDENTIALS,
   BASE_URL,
-  BUDGET_HOLDER_ACTIVE_CREDENTIALS,
-  MFA,
+  E2E_CLIENT_NAME,
+  E2E_SUPPLIER_NAME,
 } from '../utils/config.js';
-import { login } from '../utils/login.js';
-import { generateOTP } from '../utils/otp.js';
+import {
+  injectRoleAuth,
+  validateE2EPayoutConfiguration,
+  type AuthRole,
+} from '../utils/roleAuth.js';
 import {
   chooseAvailableOption,
   type InvoiceSetup,
 } from '../utils/invoiceTestData.js';
+import {
+  attachBusinessValidations,
+  attachReportMetadata,
+  attachTestData,
+  type BusinessValidationMetadata,
+  type TestDataMetadata,
+  type ApiDiagnosticsCollector,
+} from '../utils/reportingMetadata.js';
 
 interface ClientCandidate {
   clientId: number | string;
@@ -47,7 +54,28 @@ async function selectOptionByText(page: Page, combobox: Locator, text: string): 
   await exactOption.click();
 }
 
-async function openAndSelectResilientInvoiceSetup(page: Page): Promise<InvoiceSetup> {
+async function assertSuccessfulResponse(response: APIResponse, operation: string): Promise<Record<string, unknown>> {
+  expect(response.ok(), `${operation} failed with HTTP ${response.status()}`).toBeTruthy();
+  const body: unknown = await response.json().catch(() => null);
+  const root = asRecord(body);
+  const data = asRecord(root.data);
+  const businessSuccess = typeof data.success === 'boolean' ? data.success : root.success;
+  expect(businessSuccess, `${operation} returned a business-level failure.`).not.toBe(false);
+  return Object.keys(data).length > 0 ? data : root;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+async function openAndSelectApprovedInvoiceSetup(
+  page: Page,
+  diagnostics: ApiDiagnosticsCollector,
+  clientName: string,
+  supplierName: string
+): Promise<InvoiceSetup> {
   const clientListResponsePromise = page.waitForResponse(
     (response) => response.url().includes('/v1/clientList'),
     { timeout: 30_000 }
@@ -66,18 +94,33 @@ async function openAndSelectResilientInvoiceSetup(page: Page): Promise<InvoiceSe
   const clients = (await clientListResponse.json()) as ClientCandidate[];
 
   let chosen: InvoiceSetup | null = null;
-  let fallbackWithAllowedCcy: InvoiceSetup | null = null;
-  let fallbackAnyClientWithGl: InvoiceSetup | null = null;
-  let fallbackAnyClient: InvoiceSetup | null = null;
 
-  const validClients = clients.filter((c) => Number(c.clientId) > 0);
+  const validClients = clients.filter(
+    (client) =>
+      Number(client.clientId) > 0
+      && client.clientName.trim().toLocaleLowerCase() === clientName.trim().toLocaleLowerCase()
+  );
+  if (validClients.length === 0) {
+    throw new Error('Configured E2E client was not returned by the authenticated client list.');
+  }
+
   for (let start = 0; start < validClients.length; start += 10) {
     const batch = validClients.slice(start, start + 10);
     const results = await Promise.all(
       batch.map(async (client) => {
         const [detailsRes, suppliersRes] = await Promise.all([
-          page.request.get(`${apiBaseUrl}/v1/clients/${client.clientId}`, { headers }),
-          page.request.get(`${apiBaseUrl}/v1/supplierList/${client.clientId}`, { headers }),
+          diagnostics.requestDirect({
+            method: 'GET',
+            url: `${apiBaseUrl}/v1/clients/${client.clientId}`,
+            step: 'Select approved E2E client and supplier',
+            send: () => page.request.get(`${apiBaseUrl}/v1/clients/${client.clientId}`, { headers }),
+          }),
+          diagnostics.requestDirect({
+            method: 'GET',
+            url: `${apiBaseUrl}/v1/supplierList/${client.clientId}`,
+            step: 'Select approved E2E client and supplier',
+            send: () => page.request.get(`${apiBaseUrl}/v1/supplierList/${client.clientId}`, { headers }),
+          }),
         ]);
         if (!detailsRes.ok() || !suppliersRes.ok()) return null;
 
@@ -133,28 +176,92 @@ async function openAndSelectResilientInvoiceSetup(page: Page): Promise<InvoiceSe
 
     for (const item of results) {
       if (!item) continue;
-      const { client, allowedCurrencies, hasGlCode, isAutoPay, isBudgetHolder, suppliers } = item;
-      let checkedSuppliers = 0;
-      for (const supplier of suppliers) {
-        if (checkedSuppliers >= 10) break;
-        checkedSuppliers += 1;
 
-        const accountsRes = await page.request.get(
-          `${apiBaseUrl}/v1/suppliers/${supplier.supplierId}/bank-accounts`,
-          { headers }
-        );
+
+      // console.log('[E2E Client Eligibility]', {
+      //   allowedCurrencies,
+      //   hasGlCode,
+      //   isAutoPay,
+      //   isBudgetHolder,
+      //   availableSupplierCount: suppliers.length,
+      // });
+
+      const { client, allowedCurrencies, hasGlCode, isAutoPay, isBudgetHolder, suppliers } = item;
+
+      console.log('[E2E Client Eligibility]', {
+        allowedCurrencies,
+        hasGlCode,
+        isAutoPay,
+        isBudgetHolder,
+        availableSupplierCount: suppliers.length,
+      });
+
+      const selectedSuppliers = suppliers.filter(
+        (supplier) =>
+          supplier.supplierName.trim().toLocaleLowerCase()
+          === supplierName.trim().toLocaleLowerCase()
+      );
+
+
+      console.log('[E2E Supplier Eligibility]', {
+        matchingSupplierCount: selectedSuppliers.length,
+      });
+
+      for (const supplier of selectedSuppliers) {
+
+        const accountsUrl = `${apiBaseUrl}/v1/suppliers/${supplier.supplierId}/bank-accounts`;
+        const accountsRes = await diagnostics.requestDirect({
+          method: 'GET',
+          url: accountsUrl,
+          step: 'Verify approved supplier currency account',
+          send: () => page.request.get(accountsUrl, { headers }),
+        });
         if (!accountsRes.ok()) continue;
 
         const body = (await accountsRes.json()) as
           | { data?: SupplierBankCandidate[] }
           | SupplierBankCandidate[];
         const accounts = Array.isArray(body) ? body : body.data || [];
+        // const activeAccount = accounts.find(
+        //   (acc) =>
+        //     acc.bankAccountId &&
+        //     (acc.activeStatus === undefined || acc.activeStatus === 1) &&
+        //     acc.defaultCurrency
+        // );
+
+
+        console.log('[E2E Account Eligibility]', {
+          accountCount: accounts.length,
+          accounts: accounts.map((acc) => ({
+            hasBankAccountId: Boolean(acc.bankAccountId),
+            activeStatus: acc.activeStatus,
+            currency: acc.defaultCurrency,
+          })),
+        });
+
         const activeAccount = accounts.find(
           (acc) =>
             acc.bankAccountId &&
             (acc.activeStatus === undefined || acc.activeStatus === 1) &&
-            acc.defaultCurrency
+            acc.defaultCurrency &&
+            allowedCurrencies?.some(
+              (ccy) =>
+                ccy.toUpperCase() ===
+                acc.defaultCurrency?.toUpperCase()
+            )
         );
+
+
+        console.log('[E2E Account Eligibility]', {
+          accountCount: accounts.length,
+          accounts: accounts.map((acc) => ({
+            hasBankAccountId: Boolean(acc.bankAccountId),
+            activeStatus: acc.activeStatus,
+            currency: acc.defaultCurrency,
+          })),
+        });
+
+
 
         if (!activeAccount?.defaultCurrency) continue;
 
@@ -171,24 +278,9 @@ async function openAndSelectResilientInvoiceSetup(page: Page): Promise<InvoiceSe
           supplierName: supplier.supplierName,
         };
 
-        if (matchesAllowedCcy && hasGlCode && !isAutoPay && !isBudgetHolder) {
+        if (matchesAllowedCcy && hasGlCode && !isAutoPay && isBudgetHolder) {
           chosen = candidate;
           break;
-        }
-        if (matchesAllowedCcy && hasGlCode && !isAutoPay && !fallbackWithAllowedCcy) {
-          fallbackWithAllowedCcy = candidate;
-        }
-        if (matchesAllowedCcy && hasGlCode && !fallbackWithAllowedCcy) {
-          fallbackWithAllowedCcy = candidate;
-        }
-        if (matchesAllowedCcy && !fallbackWithAllowedCcy) {
-          fallbackWithAllowedCcy = candidate;
-        }
-        if (hasGlCode && !fallbackAnyClientWithGl) {
-          fallbackAnyClientWithGl = candidate;
-        }
-        if (!fallbackAnyClient) {
-          fallbackAnyClient = candidate;
         }
       }
       if (chosen) break;
@@ -196,14 +288,11 @@ async function openAndSelectResilientInvoiceSetup(page: Page): Promise<InvoiceSe
     if (chosen) break;
   }
 
-  chosen = chosen ?? fallbackWithAllowedCcy;
-
   if (!chosen) {
     throw new Error(
-      'No accessible client on this environment has Allowed Invoice Currencies (AL_INV_CCY) and a matching active supplier bank account (if the admin user has DISABLE_CLIENT_SERVICE_PREFERENCES, client preferences are hidden/blocked by the backend).'
+      'The configured E2E client and supplier do not satisfy the required invoice currency, active supplier account, GL, non-autopay, and Budget Holder approval configuration.'
     );
   }
-  console.log('[E2E] Selected setup:', chosen.client.clientName, chosen.supplierName, chosen.currency);
 
   const clientCombobox = page.locator('label[for="clientName"]').locator('..').getByRole('combobox');
   if ((await clientCombobox.innerText()).trim() !== chosen.client.clientName) {
@@ -251,74 +340,6 @@ async function openAndSelectResilientInvoiceSetup(page: Page): Promise<InvoiceSe
   return chosen;
 }
 
-async function loginUserWithCredentials(
-  page: Page,
-  credentials: { username: string; password: string },
-  roleLabel: string,
-  mfaSecret?: string
-): Promise<void> {
-  console.log(`[E2E] Logging in ${roleLabel}:`, credentials.username);
-  await page.goto(BASE_URL);
-  await page.getByPlaceholder('Username').fill(credentials.username);
-  await page.getByPlaceholder('Password').fill(credentials.password);
-  await page.getByRole('button', { name: 'Sign in' }).click();
-
-  const codeInput = page.getByRole('textbox', { name: /code/i }).first();
-  if (await codeInput.isVisible({ timeout: 3_000 }).catch(() => false)) {
-    const secret = mfaSecret ?? MFA.APPROVER;
-    if (!secret) {
-      throw new Error(`MFA challenge is active for ${roleLabel}, but no MFA secret is configured.`);
-    }
-    await codeInput.fill(generateOTP(secret));
-    await page.getByRole('button', { name: /confirm|verify/i }).click();
-  }
-
-  const changePwdHeading = page.getByRole('heading', { name: 'Change Password' });
-  const dashboardUrlPromise = page.waitForURL(
-    /\/(client-debtors|user-profile|approvals|insights|budget-holder)/,
-    { timeout: 25_000 }
-  );
-  const changePwdPromise = changePwdHeading
-    .waitFor({ state: 'visible', timeout: 8_000 })
-    .catch(() => null);
-  await Promise.race([dashboardUrlPromise, changePwdPromise]);
-
-  if (await changePwdHeading.isVisible().catch(() => false)) {
-    await page.getByPlaceholder('Enter your Password').fill(credentials.password);
-    await page.getByPlaceholder('Please confirm your Password').fill(credentials.password);
-    await page.getByRole('button', { name: 'Change Password' }).click();
-  }
-
-  await page
-    .waitForURL(/\/(client-debtors|user-profile|approvals|insights|budget-holder)/, {
-      timeout: 25_000,
-    })
-    .catch(async (err) => {
-      const loginAlerts = await page
-        .locator('[role="alert"], .text-red-500, .text-destructive, [data-sonner-toast]')
-        .allInnerTexts()
-        .catch(() => []);
-      throw new Error(
-        `${roleLabel} (${credentials.username}) failed to reach dashboard (${(err as Error).message}). Current URL: ${page.url()}. Visible alerts: ${JSON.stringify(loginAlerts)}`
-      );
-    });
-
-  await page.waitForFunction(
-    () => {
-      for (let i = 0; i < sessionStorage.length; i++) {
-        const key = sessionStorage.key(i);
-        if (key && (key.includes('accessToken') || key === 'clientJwt')) {
-          return true;
-        }
-      }
-      return false;
-    },
-    undefined,
-    { timeout: 20_000 }
-  );
-  console.log(`[E2E] ${roleLabel} logged in (URL: ${page.url()})`);
-}
-
 async function approveAsBudgetHolder(page: Page, invoiceNumber: string): Promise<void> {
   const bhNavLink = page.getByRole('link', { name: /Budget Holder/i }).first();
   if (await bhNavLink.isVisible({ timeout: 5_000 }).catch(() => false)) {
@@ -347,9 +368,8 @@ async function approveAsBudgetHolder(page: Page, invoiceNumber: string): Promise
   }
 
   if (!targetRow) {
-    const mainText = await page.locator('main').innerText().catch(() => '');
     throw new Error(
-      `Budget Holder: invoice "${invoiceNumber}" did not appear with an Approve button on ${page.url()}. Page text: ${mainText.replace(/\s+/g, ' ').slice(0, 500)}`
+      'Budget Holder invoice approval was unavailable for the generated invoice.'
     );
   }
 
@@ -370,91 +390,50 @@ async function approveAsBudgetHolder(page: Page, invoiceNumber: string): Promise
 
   await confirmBtn.click();
   const actionRes = await actionPromise;
-  if (actionRes) {
-    const bodyText = await actionRes.text().catch(() => '');
-    expect(
-      actionRes.ok(),
-      `Budget Holder approval API failed (${actionRes.status()}): ${bodyText}`
-    ).toBeTruthy();
-    console.log('[E2E] Budget Holder approval API:', actionRes.status(), bodyText.slice(0, 200));
+  if (!actionRes) {
+    throw new Error('Budget Holder approval did not receive an API response.');
   }
+  await assertSuccessfulResponse(actionRes, 'Budget Holder invoice approval');
 
   // Close summary dialog if it opens, or wait for dialog to close
   const closeSummaryBtn = page.getByRole('dialog').getByRole('button', { name: /^Close$/i });
   if (await closeSummaryBtn.isVisible({ timeout: 5_000 }).catch(() => false)) {
     await closeSummaryBtn.click();
   }
-  await expect(page.getByRole('dialog')).toBeHidden({ timeout: 15_000 }).catch(() => {});
-  console.log('[E2E] Budget Holder approved', invoiceNumber);
+  await expect(page.getByRole('dialog')).toBeHidden({ timeout: 15_000 });
 }
 
 async function approveWithAvailableLevels(
   approver1Page: Page,
   approver2Page: Page,
   sectionHeading: RegExp,
-  targetIdentifier: string | undefined
-): Promise<void> {
-  const approvedBy1 = await approveSectionItem(
-    approver1Page,
-    sectionHeading,
-    targetIdentifier,
-    'Approver 1',
-    false
-  );
+  targetIdentifier: string | undefined,
+  onApproved?: (role: string) => void
+): Promise<string[]> {
+  const approve = async (page: Page, role: string): Promise<boolean> => {
+    let completed = false;
+    await test.step(`${sectionHeading.source} approval — ${role}`, async () => {
+      completed = await approveSectionItem(page, sectionHeading, targetIdentifier, role, false);
+    });
+    if (completed) onApproved?.(role);
+    return completed;
+  };
+  const approvedBy1 = await approve(approver1Page, 'Approver 1');
   if (approvedBy1) {
-    await approveSectionItem(
-      approver2Page,
-      sectionHeading,
-      targetIdentifier,
-      'Approver 2',
-      false
-    );
-    return;
+    const approvedBy2 = await approve(approver2Page, 'Approver 2');
+    if (!approvedBy2) throw new Error('Approver 2 approval was not completed.');
+    return ['Approver 1', 'Approver 2'];
   }
 
-  const approvedBy2 = await approveSectionItem(
-    approver2Page,
-    sectionHeading,
-    targetIdentifier,
-    'Approver 2',
-    false
-  );
+  const approvedBy2 = await approve(approver2Page, 'Approver 2');
   if (approvedBy2) {
-    await approveSectionItem(
-      approver1Page,
-      sectionHeading,
-      targetIdentifier,
-      'Approver 1',
-      false
-    );
-    return;
-  }
-
-  const rowButtons = await getApprovalSection(approver1Page, sectionHeading)
-    .locator('tbody tr')
-    .filter({ hasText: targetIdentifier ?? '' })
-    .first()
-    .locator('button')
-    .evaluateAll((btns) =>
-      btns.map((b) => ({
-        title: b.getAttribute('title'),
-        ariaLabel: b.getAttribute('aria-label'),
-        text: b.textContent?.trim(),
-      }))
-    )
-    .catch(() => []);
-
-  if (rowButtons.length === 0) {
-    const batchSectionText = await getApprovalSection(approver1Page, sectionHeading)
-      .innerText()
-      .catch(() => 'section not found');
-    throw new Error(
-      `Neither Approver 1 nor Approver 2 found pending approval for ${targetIdentifier ?? 'item'} on /approvals. Section text: ${batchSectionText.replace(/\s+/g, ' ').slice(0, 600)}`
-    );
+    const approvedBy1After = await approve(approver1Page, 'Approver 1');
+    if (!approvedBy1After) throw new Error('Approver 1 approval was not completed.');
+    return ['Approver 2', 'Approver 1'];
   }
 
   throw new Error(
-    `Neither Approver 1 nor Approver 2 has an Approve button for ${targetIdentifier ?? 'item'} on /approvals (buttons on row for Approver 1: ${JSON.stringify(rowButtons)}). Check Approval Setup / user approval privileges for this client.`
+    `Neither Approver 1 nor Approver 2 had an available approval action for the generated ${sectionHeading.source}.`
   );
 }
 
@@ -486,12 +465,7 @@ async function applyApprovalFilters(
       )
       .catch(() => null);
     await batchHeading.click();
-    const searchRes = await searchResPromise;
-    if (searchRes) {
-      const reqBody = searchRes.request().postData() ?? '';
-      const resText = await searchRes.text().catch(() => '');
-      console.log('[E2E] Batch expand /v1/approval/search req:', reqBody, 'res:', resText.slice(0, 400));
-    }
+    await searchResPromise;
   }
 }
 
@@ -544,11 +518,8 @@ async function approveSectionItem(
 
   if (!rowToApprove) {
     if (required) {
-      const sectionText = await getApprovalSection(page, sectionHeading)
-        .innerText()
-        .catch(() => 'section not found');
       throw new Error(
-        `${roleLabel}: item ${targetIdentifier ? `"${targetIdentifier}"` : ''} did not appear for approval on /approvals within 30s. Section text: ${sectionText.slice(0, 600)}`
+        `${roleLabel}: the generated item did not appear in the required approval queue.`
       );
     }
     return false;
@@ -559,29 +530,7 @@ async function approveSectionItem(
     .first()
     .click();
   await confirmApprovalDialog(page, roleLabel);
-  console.log(`[E2E] ${roleLabel} approved ${targetIdentifier ?? 'item'}`);
   return true;
-}
-
-async function injectSessionStorage(page: Page, authFile: string, roleLabel: string): Promise<void> {
-  if (!fs.existsSync(authFile)) {
-    throw new Error(
-      `${roleLabel} auth file not found: ${authFile}. Run tests/LoginPage/SuccessFullLogin.spec.ts for ${BASE_URL}.`
-    );
-  }
-
-  const auth = JSON.parse(fs.readFileSync(authFile, 'utf-8'));
-  const sessionData: Record<string, string> = auth.sessionStorage ?? {};
-  if (Object.keys(sessionData).length === 0) {
-    throw new Error(`${roleLabel} auth file contains no sessionStorage data.`);
-  }
-
-  await page.goto(BASE_URL);
-  await page.evaluate((data) => {
-    for (const [key, value] of Object.entries(data)) {
-      sessionStorage.setItem(key, value);
-    }
-  }, sessionData);
 }
 
 function getApprovalSection(page: Page, sectionTitle: RegExp): Locator {
@@ -614,14 +563,10 @@ async function confirmApprovalDialog(page: Page, roleLabel = 'Approver'): Promis
   }
 
   const approvalRes = await approvalApiPromise;
-  if (approvalRes) {
-    const bodyText = await approvalRes.text().catch(() => '');
-    expect(
-      approvalRes.ok(),
-      `${roleLabel} approval API failed (${approvalRes.status()}): ${bodyText}`
-    ).toBeTruthy();
-    console.log(`[E2E] ${roleLabel} approval API:`, approvalRes.status(), bodyText.slice(0, 200));
+  if (!approvalRes) {
+    throw new Error(`${roleLabel} approval did not receive an API response.`);
   }
+  await assertSuccessfulResponse(approvalRes, `${roleLabel} approval`);
 
   await expect(dialog).toBeHidden({ timeout: 20_000 });
 }
@@ -648,58 +593,138 @@ async function selectReleaseDate(page: Page): Promise<void> {
   throw new Error('No enabled release date found within next 7 days.');
 }
 
-test('end-to-end payout flow: login -> create invoice -> L1 & L2 & BH approve invoice -> create batch -> L1 & L2 approve batch -> release batch', async ({
+test('E2E payout smoke: create and approve invoice and batch; release requires opt-in', async ({
   browser,
-}) => {
+  apiDiagnostics,
+}, testInfo) => {
   test.setTimeout(300_000);
-
-  await test.step('0. Login as Admin, Approver 1, Approver 2, and Budget Holder', async () => {
-    const loginContext = await browser.newContext();
+  const releaseOptIn = process.env.E2E_ALLOW_BATCH_RELEASE === '1';
+  const invoiceNumber = `INV-FLOW-${Date.now()}`;
+  const validations: BusinessValidationMetadata[] = [];
+  const recordedSteps = new Set<string>();
+  const plannedSteps = [
+    'Configuration preflight',
+    'Authentication outcome — Admin',
+    'Authentication outcome — Approver 1',
+    'Authentication outcome — Approver 2',
+    'Authentication outcome — Budget Holder',
+    'Client and supplier selection',
+    'Invoice creation',
+    'Invoice approval: Approver 1',
+    'Invoice approval: Approver 2',
+    'Invoice approval: Budget Holder',
+    'Payment batch creation',
+    'Payment batch approval: Approver 1',
+    'Payment batch approval: Approver 2',
+    'Batch release',
+  ];
+  const recordValidation = (
+    scenario: string,
+    status: 'Passed' | 'Failed' | 'Not run',
+    expectedBehaviour: string,
+    actualBehaviour: string
+  ) => {
+    recordedSteps.add(scenario);
+    const validation: BusinessValidationMetadata = {
+      expected: status !== 'Failed',
+      scenario,
+      expectedBehaviour,
+      actualBehaviour,
+      status,
+      ...(status === 'Failed' ? { failureCategory: 'execution_failure' } : {}),
+    };
+    const previousIndex = validations.findIndex((entry) => entry.scenario === scenario);
+    if (previousIndex >= 0) validations[previousIndex] = validation;
+    else validations.push(validation);
+  };
+  const runStep = async <T>(
+    scenario: string,
+    expectedBehaviour: string,
+    action: () => Promise<T>
+  ): Promise<T> => {
+    apiDiagnostics.setStep(scenario);
     try {
-      const loginPage = await loginContext.newPage();
-      await login(loginPage);
-    } finally {
-      await loginContext.close();
+      const result = await test.step(scenario, action);
+      recordValidation(scenario, 'Passed', expectedBehaviour, 'Completed and verified.');
+      return result;
+    } catch (error) {
+      recordValidation(scenario, 'Failed', expectedBehaviour, 'Failed; see the Playwright error and API diagnostics.');
+      throw error;
     }
-  });
-
-  const adminContext = await browser.newContext();
-  const approverContext = await browser.newContext();
-  const approver2Context = await browser.newContext();
-  const budgetHolderContext = await browser.newContext();
+  };
+  const contexts: Awaited<ReturnType<typeof browser.newContext>>[] = [];
+  let setupCurrency = '';
+  let createdInvoiceId: string | undefined;
+  let createdBatchNo: string | undefined;
+  let observedBatchStatus = 'Not captured';
 
   try {
-    const adminPage = await adminContext.newPage();
-    const approverPage = await approverContext.newPage();
-    const approver2Page = await approver2Context.newPage();
-    const budgetHolderPage = await budgetHolderContext.newPage();
-
-    await injectSessionStorage(adminPage, ADMIN_AUTH_FILE, 'Admin');
-    await injectSessionStorage(approverPage, APPROVER_AUTH_FILE, 'Approver 1');
-    await loginUserWithCredentials(
-      approver2Page,
-      APPROVER2_ACTIVE_CREDENTIALS,
-      'Approver 2',
-      (MFA as Record<string, string | undefined>).APPROVER2
+    await attachReportMetadata(testInfo, {
+      testCaseId: 'E2E-PAYOUT-001',
+      module: 'General',
+      scenario: testInfo.title,
+      preconditions: 'Four role snapshots and explicitly approved environment-specific E2E data.',
+      expectedResult: releaseOptIn
+        ? 'Invoice and batch approvals complete; release is attempted only with explicit opt-in.'
+        : 'Invoice and batch approvals complete; execution stops before release.',
+    });
+    await runStep(
+      'Configuration preflight',
+      'All four role credentials and approved E2E client/supplier are configured. MFA secrets are required only when challenged.',
+      async () => validateE2EPayoutConfiguration()
     );
-    await loginUserWithCredentials(
-      budgetHolderPage,
-      BUDGET_HOLDER_ACTIVE_CREDENTIALS,
-      'Budget Holder'
+    const adminContext = await browser.newContext();
+    contexts.push(adminContext);
+    const approverContext = await browser.newContext();
+    contexts.push(approverContext);
+    const approver2Context = await browser.newContext();
+    contexts.push(approver2Context);
+    const budgetHolderContext = await browser.newContext();
+    contexts.push(budgetHolderContext);
+
+    const pages: Record<AuthRole, Page> = {
+      admin: await adminContext.newPage(),
+      approver: await approverContext.newPage(),
+      approver2: await approver2Context.newPage(),
+      budgetHolder: await budgetHolderContext.newPage(),
+    };
+    for (const page of Object.values(pages)) apiDiagnostics.watchPage(page);
+
+    const roles: Array<[AuthRole, string]> = [
+      ['admin', 'Admin'],
+      ['approver', 'Approver 1'],
+      ['approver2', 'Approver 2'],
+      ['budgetHolder', 'Budget Holder'],
+    ];
+    for (const [role, label] of roles) {
+      await runStep(
+        `Authentication outcome — ${label}`,
+        `${label} snapshot matches the selected environment and protected-page access is valid.`,
+        () => injectRoleAuth(pages[role], role)
+      );
+    }
+
+    const adminPage = pages.admin;
+    const approverPage = pages.approver;
+    const approver2Page = pages.approver2;
+    const budgetHolderPage = pages.budgetHolder;
+
+    const setup = await runStep(
+      'Client and supplier selection',
+      'The configured approved client and supplier have the required active currency account, GL, and Budget Holder workflow.',
+      () => openAndSelectApprovedInvoiceSetup(
+        adminPage,
+        apiDiagnostics,
+        E2E_CLIENT_NAME,
+        E2E_SUPPLIER_NAME
+      )
     );
+    setupCurrency = setup.currency;
 
-    const invoiceNumber = `INV-FLOW-${Date.now()}`;
-    let setupClientName = '';
-    let setupCurrency = '';
-    let createdInvoiceId: string | undefined;
-    let createdBatchNo: string | undefined;
-
-    await test.step('1. Admin creates an invoice', async () => {
-      console.log('[E2E] Step 1: Admin creates an invoice');
-      const setup = await openAndSelectResilientInvoiceSetup(adminPage);
-      setupClientName = setup.client.clientName;
-      setupCurrency = setup.currency;
-
+    await runStep(
+      'Invoice creation',
+      'Invoice creation API succeeds and the generated invoice reference is correlated.',
+      async () => {
       await adminPage.getByRole('textbox', { name: 'Supplier Invoice Number' }).fill(invoiceNumber);
 
       const invoiceTypeCombobox = adminPage
@@ -765,43 +790,42 @@ test('end-to-end payout flow: login -> create invoice -> L1 & L2 & BH approve in
         { timeout: 30_000 }
       );
       await adminPage.getByRole('button', { name: 'Submit' }).first().click();
-      const response = await createInvoiceResponse.catch(async (err) => {
-        const alerts = await adminPage
-          .locator('[role="alert"], .text-red-500, .text-red-600, .text-destructive, [data-sonner-toast]')
-          .allInnerTexts()
-          .catch(() => []);
-        throw new Error(
-          `Invoice POST /invoices did not fire (${(err as Error).message}). Visible errors/alerts: ${JSON.stringify(alerts)}`
-        );
+      const response = await createInvoiceResponse.catch(() => {
+        throw new Error('Invoice create request was not observed.');
       });
-      const invResText = await response.text().catch(() => '');
-      expect(
-        response.ok(),
-        `Invoice creation failed with HTTP ${response.status()}: ${invResText}`
-      ).toBeTruthy();
-      try {
-        const parsed = JSON.parse(invResText) as { data?: { invoiceId?: string | number } };
-        if (parsed?.data?.invoiceId) createdInvoiceId = String(parsed.data.invoiceId);
-      } catch {
-        // ignore parse failure
+      const responseData = await assertSuccessfulResponse(response, 'Invoice creation');
+      const invoiceId = responseData.invoiceId;
+      if (typeof invoiceId === 'string' || typeof invoiceId === 'number') {
+        createdInvoiceId = String(invoiceId);
       }
-      console.log('[E2E] Create Invoice response:', invResText.slice(0, 250));
       await adminPage.waitForLoadState('networkidle').catch(() => {});
     });
 
-    await test.step('2. Approver 1, Approver 2, and Budget Holder approve the invoice', async () => {
-      console.log('[E2E] Step 2: L1 & L2 approve invoice', invoiceNumber);
-      await approveWithAvailableLevels(
+    await runStep(
+      'Invoice approvals: Approver 1 and Approver 2',
+      'Both required approver accounts successfully approve the generated invoice.',
+      async () => approveWithAvailableLevels(
         approverPage,
         approver2Page,
         /^Invoice(?:\s*\(\d+\))?$/i,
-        invoiceNumber
-      );
-      await approveAsBudgetHolder(budgetHolderPage, invoiceNumber);
-    });
+        invoiceNumber,
+        (role) => {
+          const scenario = `Invoice approval: ${role}`;
+          apiDiagnostics.setStep(scenario);
+          recordValidation(scenario, 'Passed', `${role} approves the invoice.`, 'Approval response succeeded.');
+        }
+      )
+    );
+    await runStep(
+      'Invoice approval: Budget Holder',
+      'Budget Holder approves the generated invoice.',
+      () => approveAsBudgetHolder(budgetHolderPage, invoiceNumber)
+    );
 
-    await test.step('3. Admin creates a payment batch', async () => {
-      console.log('[E2E] Step 3: Admin creates batch');
+    await runStep(
+      'Payment batch creation',
+      'A batch is created containing the generated invoice and its returned batch reference is captured.',
+      async () => {
       await adminPage.goto(`${BASE_URL}/payments?tab=payment-batches`);
       await expect(adminPage.getByRole('button', { name: 'Create Batch' })).toBeVisible({
         timeout: 30_000,
@@ -812,7 +836,7 @@ test('end-to-end payout flow: login -> create invoice -> L1 & L2 & BH approve in
       await expect(dialog).toBeVisible({ timeout: 15_000 });
 
       const clientCombo = dialog.getByRole('combobox').filter({ hasText: 'Choose a client' });
-      await selectOptionByText(adminPage, clientCombo, setupClientName);
+      await selectOptionByText(adminPage, clientCombo, E2E_CLIENT_NAME);
 
       const debitAccountCombo = dialog
         .getByRole('combobox')
@@ -833,7 +857,7 @@ test('end-to-end payout flow: login -> create invoice -> L1 & L2 & BH approve in
         await selectOptionByText(
           adminPage,
           dialog.getByRole('combobox').filter({ hasText: 'Choose a client' }),
-          setupClientName
+          E2E_CLIENT_NAME
         );
         await chooseAvailableOption(
           adminPage,
@@ -846,12 +870,8 @@ test('end-to-end payout flow: login -> create invoice -> L1 & L2 & BH approve in
         .locator('tbody tr')
         .filter({ hasText: invoiceNumber })
         .first();
-      const invoiceRow = (await targetInvoiceRow.isVisible().catch(() => false))
-        ? targetInvoiceRow
-        : dialog.locator('tbody tr').first();
-
-      await expect(invoiceRow).toBeVisible({ timeout: 20_000 });
-      await invoiceRow.getByRole('checkbox').check();
+      await expect(targetInvoiceRow).toBeVisible({ timeout: 20_000 });
+      await targetInvoiceRow.getByRole('checkbox').check();
 
       await selectReleaseDate(adminPage);
 
@@ -875,107 +895,146 @@ test('end-to-end payout flow: login -> create invoice -> L1 & L2 & BH approve in
       await expect(createBatchBtn).toBeEnabled({ timeout: 10_000 });
       await createBatchBtn.click();
 
-      const batchResponse = await createBatchResponsePromise.catch(async (err) => {
-        const alerts = await adminPage
-          .locator('[role="alert"], .text-red-500, .text-red-600, .text-destructive, [data-sonner-toast]')
-          .allInnerTexts()
-          .catch(() => []);
-        throw new Error(
-          `Create Batch POST did not fire (${(err as Error).message}). Visible errors/alerts: ${JSON.stringify(alerts)}`
-        );
+      const batchResponse = await createBatchResponsePromise.catch(() => {
+        throw new Error('Payment batch creation request was not observed.');
       });
-      expect(batchResponse.ok(), `Batch creation failed with HTTP ${batchResponse.status()}`).toBeTruthy();
-
-      const body = await batchResponse.json().catch(() => null);
-      if (body && typeof body === 'object') {
-        const dataObj = (body as { data?: Record<string, unknown> }).data ?? (body as Record<string, unknown>);
-        expect(
-          dataObj.success,
-          `Create Batch API returned success=false: ${String(dataObj.message ?? JSON.stringify(body))}`
-        ).not.toBe(false);
-        const candidate = dataObj.batchNo ?? dataObj.batchId;
-        if (typeof candidate === 'string' || typeof candidate === 'number') {
-          createdBatchNo = String(candidate);
-        }
+      const batchData = await assertSuccessfulResponse(batchResponse, 'Payment batch creation');
+      const candidate = batchData.batchNo ?? batchData.batchId;
+      if (typeof candidate !== 'string' && typeof candidate !== 'number') {
+        throw new Error('Payment batch creation succeeded without a correlatable batch reference.');
       }
+      createdBatchNo = String(candidate);
 
-      await expect(dialog)
-        .toBeHidden({ timeout: 25_000 })
-        .catch(async (err) => {
-          const alerts = await adminPage
-            .locator('[role="alert"], [data-sonner-toast], .text-destructive')
-            .allInnerTexts()
-            .catch(() => []);
-          throw new Error(
-            `Create Batch dialog stayed open (${(err as Error).message}). Batch response body: ${JSON.stringify(body)}. Visible alerts/toasts: ${JSON.stringify(alerts)}`
-          );
-        });
+      await expect(dialog).toBeHidden({ timeout: 25_000 });
     });
 
-    await test.step('4. Approver 1 & Approver 2 approve the payment batch', async () => {
-      console.log('[E2E] Step 4: L1 & L2 approve batch', createdBatchNo ?? '');
-      await approveWithAvailableLevels(
+    if (!createdBatchNo) {
+      throw new Error('Cannot continue without the created payment batch reference.');
+    }
+
+    await runStep(
+      'Payment batch approvals: Approver 1 and Approver 2',
+      'Both required approver accounts successfully approve the created payment batch.',
+      async () => approveWithAvailableLevels(
         approverPage,
         approver2Page,
         /^Payment Batch(?:\s*\(\d+\))?$/i,
-        createdBatchNo
+        createdBatchNo,
+        (role) => {
+          const scenario = `Payment batch approval: ${role}`;
+          apiDiagnostics.setStep(scenario);
+          recordValidation(scenario, 'Passed', `${role} approves the payment batch.`, 'Approval response succeeded.');
+        }
+      )
+    );
+
+    if (!releaseOptIn) {
+      await test.step('Batch release — Not run (explicit opt-in is disabled)', async () => {});
+      recordValidation(
+        'Batch release',
+        'Not run',
+        'Release the payment batch only when E2E_ALLOW_BATCH_RELEASE=1 is explicitly enabled.',
+        'Not run; this execution scope stopped before payment release.'
       );
-    });
+    } else {
+      try {
+        const releaseOutcome = await runStep(
+          'Batch release — explicit opt-in',
+          'The generated batch is explicitly released and its resulting application status is verified.',
+          async () => {
+            await adminPage.goto(`${BASE_URL}/payments?tab=payment-batches`);
+            await expect(adminPage.locator('table')).toBeVisible({ timeout: 30_000 });
+            await adminPage.getByPlaceholder('Search batches...').fill(createdBatchNo);
+            await adminPage.getByRole('button', { name: 'Apply Filters' }).click();
+            await adminPage.waitForLoadState('networkidle').catch(() => {});
 
-    await test.step('5. Admin releases the payment batch', async () => {
-      console.log('[E2E] Step 5: Admin releases batch');
-      await adminPage.goto(`${BASE_URL}/payments?tab=payment-batches`);
-      await expect(adminPage.locator('table')).toBeVisible({ timeout: 30_000 });
+            const batchRow = adminPage.locator('table tbody tr')
+              .filter({ hasText: createdBatchNo })
+              .first();
+            await expect(batchRow).toBeVisible({ timeout: 30_000 });
+            const initialText = (await batchRow.innerText()).replace(/\s+/g, ' ');
+            const initialStatus = initialText.match(/Sent for Execution|Released|Executed|Completed|Awaiting Release/i)?.[0];
+            if (initialStatus && /Sent for Execution|Released|Executed|Completed/i.test(initialStatus)) {
+              observedBatchStatus = initialStatus;
+              return 'release-not-needed';
+            }
 
-      if (createdBatchNo) {
-        await adminPage.getByPlaceholder('Search batches...').fill(createdBatchNo);
-        await adminPage.getByRole('button', { name: 'Apply Filters' }).click();
-        await adminPage.waitForLoadState('networkidle').catch(() => {});
-      } else {
-        const statusCombo = adminPage
-          .getByRole('combobox')
-          .filter({ hasText: /All Statuses/i })
-          .first();
-        await statusCombo.click();
-        const statusDialog = adminPage.getByRole('dialog').last();
-        await expect(statusDialog).toBeVisible({ timeout: 10_000 });
-        await statusDialog.getByText('Awaiting Release', { exact: true }).click();
-        await adminPage.keyboard.press('Escape');
-        await adminPage.getByRole('button', { name: 'Apply Filters' }).click();
+            await batchRow.dblclick();
+            const releaseButton = adminPage.getByRole('button', { name: 'Release Payment Batch' });
+            await expect(releaseButton).toBeEnabled({ timeout: 15_000 });
+            await releaseButton.click();
+
+            const closeButton = adminPage.getByRole('button', { name: 'Close' }).last();
+            await expect(closeButton).toBeVisible({ timeout: 20_000 });
+            await closeButton.click();
+
+            await adminPage.reload();
+            await adminPage.getByPlaceholder('Search batches...').fill(createdBatchNo);
+            await adminPage.getByRole('button', { name: 'Apply Filters' }).click();
+            const updatedRow = adminPage.locator('table tbody tr')
+              .filter({ hasText: createdBatchNo })
+              .first();
+            await expect(updatedRow).toContainText(/Sent for Execution|Released/i, { timeout: 30_000 });
+            const updatedText = (await updatedRow.innerText()).replace(/\s+/g, ' ');
+            observedBatchStatus = updatedText.match(/Sent for Execution|Released/i)?.[0] || 'Not captured';
+            return 'release-completed';
+          }
+        );
+        if (releaseOutcome === 'release-not-needed') {
+          recordValidation(
+            'Batch release',
+            'Not run',
+            'Release action is available only while the generated batch is awaiting release.',
+            `No release action taken; observed status was ${observedBatchStatus}. Provider settlement was not verified.`
+          );
+        } else {
+          recordValidation(
+            'Batch release',
+            'Passed',
+            'The explicit release action changes the generated batch to a released/execution state.',
+            `Observed batch status: ${observedBatchStatus}. Provider settlement was not verified.`
+          );
+        }
+      } catch (error) {
+        recordValidation(
+          'Batch release',
+          'Failed',
+          'The explicit release action changes the generated batch to a released/execution state.',
+          'Release failed; see the Playwright error and API diagnostics.'
+        );
+        throw error;
       }
-
-      const specificBatchRow = createdBatchNo
-        ? adminPage.locator('table tbody tr').filter({ hasText: createdBatchNo }).first()
-        : null;
-      const batchRow =
-        specificBatchRow && (await specificBatchRow.isVisible({ timeout: 15_000 }).catch(() => false))
-          ? specificBatchRow
-          : adminPage.locator('table tbody tr').first();
-
-      await expect(batchRow).toBeVisible({ timeout: 30_000 });
-      const batchRowText = (await batchRow.innerText()).replace(/\s+/g, ' ');
-      console.log('[E2E] Step 5 batch row:', batchRowText);
-
-      if (/Sent for Execution|Released|Executed|Completed/i.test(batchRowText)) {
-        console.log('[E2E] Batch already transitioned to execution after L2 approval');
-        await expect(batchRow).toContainText(/Sent for Execution|Released|Executed|Completed/i);
-        return;
-      }
-
-      await batchRow.dblclick();
-
-      const releaseButton = adminPage.getByRole('button', { name: 'Release Payment Batch' });
-      await expect(releaseButton).toBeEnabled({ timeout: 15_000 });
-      await releaseButton.click();
-
-      const closeButton = adminPage.getByRole('button', { name: 'Close' }).last();
-      await expect(closeButton).toBeVisible({ timeout: 20_000 });
-      await closeButton.click();
-    });
+    }
   } finally {
-    await adminContext.close();
-    await approverContext.close();
-    await approver2Context.close();
-    await budgetHolderContext.close();
+    for (const context of contexts) await context.close();
+    for (const scenario of plannedSteps) {
+      if (!recordedSteps.has(scenario)) {
+        const expected = scenario === 'Batch release'
+          ? 'Release is opt-in and may be intentionally disabled.'
+          : 'This workflow milestone is reached only after its prerequisites complete.';
+        recordValidation(scenario, 'Not run', expected, 'Not run because an earlier step did not complete.');
+      }
+    }
+    const releaseValidation = validations.find((item) => item.scenario === 'Batch release');
+    const finalBusinessStatus = releaseValidation?.status === 'Passed'
+      ? `Batch status: ${observedBatchStatus}; provider settlement not verified.`
+      : releaseValidation?.status === 'Not run'
+        ? 'Pre-release execution; batch release not run.'
+        : 'Workflow incomplete; no settlement outcome established.';
+    const testData: TestDataMetadata = {
+      clientSupplierReference: `${E2E_CLIENT_NAME} / ${E2E_SUPPLIER_NAME}`,
+      invoiceReference: invoiceNumber,
+      applicationRecordId: createdInvoiceId,
+      currency: setupCurrency || undefined,
+      approvalConfiguration: 'Approver 1 + Approver 2 + Budget Holder',
+      finalBusinessStatus,
+      additionalParameters: {
+        executionScope: releaseOptIn ? 'Explicit release opt-in' : 'Pre-release only',
+        paymentRelease: releaseOptIn ? 'Opted in' : 'Not run',
+        batchReference: createdBatchNo || 'Not captured',
+      },
+    };
+    await attachTestData(testInfo, testData);
+    await attachBusinessValidations(testInfo, validations);
   }
 });

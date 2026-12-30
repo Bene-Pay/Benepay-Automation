@@ -11,3 +11,8 @@ node_modules/
 .auth/
 .last-run.json
 all-results.json
+# Generated automation execution reports
+/reports/
+
+# Local authentication artifacts
+/auth.json

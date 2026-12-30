@@ -80,6 +80,8 @@ const authEnvironment = ENVIRONMENT.toLowerCase();
 export const AUTH_FILES = {
   admin: `.auth/${authEnvironment}-admin-auth.json`,
   approver: `.auth/${authEnvironment}-approver-auth.json`,
+  approver2: `.auth/${authEnvironment}-approver2-auth.json`,
+  budgetHolder: `.auth/${authEnvironment}-budget-holder-auth.json`,
 };
 export const ADMIN_AUTH_FILE = AUTH_FILES.admin;
 export const APPROVER_AUTH_FILE = AUTH_FILES.approver;
@@ -166,8 +168,28 @@ export const BUDGET_HOLDER_ACTIVE_CREDENTIALS =
     ENVIRONMENT as keyof typeof BUDGET_HOLDER_CREDENTIALS
   ];
 
+export const E2E_CLIENT_NAME =
+  ENVIRONMENT === 'DEV'
+    ? process.env.DEV_E2E_CLIENT_NAME || ''
+    : ENVIRONMENT === 'UAT'
+      ? process.env.UAT_E2E_CLIENT_NAME || ''
+      : '';
+export const E2E_SUPPLIER_NAME =
+  ENVIRONMENT === 'DEV'
+    ? process.env.DEV_E2E_SUPPLIER_NAME || ''
+    : ENVIRONMENT === 'UAT'
+      ? process.env.UAT_E2E_SUPPLIER_NAME || ''
+      : '';
+
 // MFA
+const environmentMfa = (role: string, legacyName?: string): string =>
+  process.env[`${ENVIRONMENT}_${role}_MFA_SECRET`]
+  || (legacyName ? process.env[legacyName] : '')
+  || '';
+
 export const MFA = {
-  admin: process.env.ADMIN_MFA_SECRET!,
-  APPROVER: process.env.APPROVER_MFA_SECRET!,
+  admin: environmentMfa('ADMIN', 'ADMIN_MFA_SECRET'),
+  APPROVER: environmentMfa('APPROVER', 'APPROVER_MFA_SECRET'),
+  approver2: environmentMfa('APPROVER2'),
+  budgetHolder: environmentMfa('BUDGET_HOLDER'),
 };

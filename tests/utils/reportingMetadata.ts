@@ -446,7 +446,7 @@ function sanitizeObject(value: unknown): unknown {
       output[key] = '[masked]';
     } else if (/clientSupplierReference/i.test(key) && item) {
       output[key] = '[masked]';
-    } else if (/clientId|supplierId|invoiceId|invoiceNo|invoiceNumber|invoiceReference|applicationRecordId/i.test(key)) {
+    } else if (/clientId|supplierId|invoiceId|invoiceNo|invoiceNumber|invoiceReference|applicationRecordId|batchId|batchNo|batchReference/i.test(key)) {
       output[key] = maskIdentifier(item);
     } else {
       output[key] = sanitizeObject(item);

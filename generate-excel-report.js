@@ -374,7 +374,8 @@ function testDataRows(execution) {
   const rows = [];
   const approvedParameterNames = new Set([
     'recordCount', 'lineItemCount', 'currency', 'fileType', 'invoiceDate', 'dueDate',
-    'approvalConfiguration', 'finalBusinessStatus',
+    'approvalConfiguration', 'finalBusinessStatus', 'executionScope', 'paymentRelease',
+    'batchReference',
   ]);
   for (const test of (execution.tests || []).filter((item) => item.finalAttempt !== false)) {
     const data = test.testData || {};

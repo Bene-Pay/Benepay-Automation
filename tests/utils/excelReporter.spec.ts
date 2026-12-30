@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { formatFailureReason } from './excelReporter.js';
-import { ApiDiagnosticsCollector } from './reportingMetadata.js';
+import { ApiDiagnosticsCollector, attachTestData } from './reportingMetadata.js';
 
 test('failure reason includes locator details and excludes stack frames', () => {
   const reason = formatFailureReason(
@@ -86,4 +86,22 @@ test('browser API capture is idempotent and marks explicitly expected negative r
   expect(report.diagnostics).toHaveLength(1);
   expect(report.diagnostics[0].httpStatus).toBe(400);
   expect(report.diagnostics[0].expectedOutcome).toBe('Expected local negative response');
+});
+
+test('test data masks generated batch references while retaining approved scope metadata', async ({}, testInfo) => {
+  await attachTestData(testInfo, {
+    additionalParameters: {
+      batchReference: 'BATCH-12345678',
+      executionScope: 'Pre-release only',
+    },
+  });
+
+  const attachment = testInfo.attachments.find(
+    (item) => item.name === 'benepay-test-data.json'
+  );
+  if (!attachment?.body) throw new Error('Test data attachment was not created.');
+
+  const testData = JSON.parse(attachment.body.toString('utf8'));
+  expect(testData.additionalParameters.batchReference).toBe('***5678');
+  expect(testData.additionalParameters.executionScope).toBe('Pre-release only');
 });
